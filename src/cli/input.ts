@@ -2,6 +2,7 @@ import { hex, integer, key, paperText, reject } from '../errors.js';
 import { type Box, layerCap, rotation, validateWork, type Layer, type Work } from '../desk/layout.js';
 import { rasterCap } from '../plate/binary.js';
 import { readInk, type Ink, type PlateDraft } from '../plate/format.js';
+import type { RegisteredPlate, ScopeBox } from '../receipt/claim.js';
 
 const decoder = new TextDecoder('utf8', { fatal: true });
 export const configCap = 1_200_000;
@@ -121,4 +122,33 @@ export function expected(value: unknown): import('../desk/inventory.js').Expecte
     return { ...dimensions(row), digest: hex(row.digest, '原件摘要'), ink: readInk(row.ink),
       ref: { studio: key(r.studio, '制版室'), id: key(r.id, '印版号'), revision: integer(r.revision, 1, 65535, '版号') } };
   });
+}
+
+export function scope(value: unknown): ScopeBox {
+  const obj = object(value, ['x', 'y', 'w', 'h']);
+  return {
+    x: integer(obj.x, 0, rasterCap - 1, '许可区起始横轴'),
+    y: integer(obj.y, 0, rasterCap - 1, '许可区起始纵轴'),
+    w: integer(obj.w, 1, rasterCap, '许可区宽'),
+    h: integer(obj.h, 1, rasterCap, '许可区高'),
+  };
+}
+
+export function registry(value: unknown): RegisteredPlate[] {
+  return list(value, 1, layerCap, '登记原件').map(item => {
+    const row = object(item, ['ref', 'digest', 'catalogDigest', 'width', 'height', 'ink']);
+    const r = object(row.ref, ['studio', 'id', 'revision']);
+    return {
+      ...dimensions(row),
+      digest: hex(row.digest, '原版摘要'),
+      catalogDigest: hex(row.catalogDigest, '目录摘要'),
+      ink: readInk(row.ink),
+      ref: { studio: key(r.studio, '制版室'), id: key(r.id, '印版号'),
+        revision: integer(r.revision, 1, 65535, '版号') },
+    };
+  });
+}
+
+export function names(value: unknown): string[] {
+  return list(value, 1, layerCap, '公开版层名').map(item => key(item, '版层名'));
 }

@@ -109,6 +109,65 @@ test('原子输出失败时不遗留部分交接件，且限制文件大小和�
   assert.deepEqual((await readdir(folder)).sort(), ['first', 'link']);
 });
 
+test('范围领取件经正式 CLI 出件、独立登记回读，并拦截超范围与错登记', async context => {
+  const dir = await mkdtemp(join(tmpdir(), 'proof-claim-'));
+  context.after(() => rm(dir, { force: true, recursive: true }));
+  const grid = (n: number, fn: (r: number, c: number) => number) =>
+    Array.from({ length: n }, (_, r) => Array.from({ length: n }, (_, c) => fn(r, c)));
+  const frameDraft = {
+    studio: 'WEST', id: 'FRAME', revision: 1, ink: 'black' as const, width: 64, height: 64,
+    rows: grid(64, (r, c) => ((r + c) % 7 === 0 ? 0 : 3)),
+  };
+  const letterDraft = {
+    studio: 'EAST', id: 'LETTER', revision: 1, ink: 'gold' as const, width: 64, height: 64,
+    rows: grid(64, (r, c) => (r * c % 5 === 0 ? 0 : 5)),
+  };
+  const [frameJson, letterJson, frameBin, letterBin, orderJson, scopeJson, claimBin, registryJson] =
+    ['frame-json', 'letter-json', 'frame', 'letter', 'order', 'scope', 'claim', 'registry']
+      .map(f => join(dir, f));
+  await writeFile(frameJson, JSON.stringify(frameDraft));
+  await writeFile(letterJson, JSON.stringify(letterDraft));
+  assert.equal(invoke('encode', frameJson, frameBin).status, 0);
+  assert.equal(invoke('encode', letterJson, letterBin).status, 0);
+  const frameMeta = JSON.parse(invoke('catalog', frameBin).stdout);
+  const letterMeta = JSON.parse(invoke('catalog', letterBin).stdout);
+  const order = {
+    name: '南厅大展签', station: 'BENCH-2', width: 72, height: 70,
+    trim: { x: 2, y: 2, width: 66, height: 64 }, pointBudget: 40,
+    inkBudget: { black: 40000, gold: 40000 },
+    layers: [
+      { name: 'FRAME', plate: frameMeta.ref, digest: frameMeta.digest, ink: 'black', x: 2, y: 2, rotate: 0 },
+      { name: 'TEXT', plate: letterMeta.ref, digest: letterMeta.digest, ink: 'gold', x: 3, y: 3, rotate: 90 },
+    ],
+  };
+  await writeFile(orderJson, JSON.stringify(order));
+  await writeFile(scopeJson, JSON.stringify({ x: 2, y: 2, w: 40, h: 40 }));
+  await writeFile(registryJson, JSON.stringify([
+    (({ catalogBytes, ...rest }) => rest)(frameMeta),
+    (({ catalogBytes, ...rest }) => rest)(letterMeta),
+  ]));
+  const issued = invoke('claim', scopeJson, orderJson, claimBin, frameBin, letterBin);
+  assert.equal(issued.status, 0, issued.stderr);
+  const verified = invoke('verify-claim', claimBin, registryJson);
+  assert.equal(verified.status, 0, verified.stderr);
+  const parsed = JSON.parse(verified.stdout);
+  assert.equal(parsed.layers.length, 2);
+  assert.deepEqual(parsed.scope, { x: 2, y: 2, w: 40, h: 40 });
+  const handover = join(dir, 'handover');
+  const oldFlow = invoke('release', orderJson, handover, frameBin, letterBin);
+  assert.equal(oldFlow.status, 0, oldFlow.stderr);
+  const claimSize = (await readFile(claimBin)).length;
+  const handoverSize = (await readFile(handover)).length;
+  assert.ok(claimSize < handoverSize);
+  const badRegistry = join(dir, 'bad-registry');
+  await writeFile(badRegistry, JSON.stringify([
+    { ...frameMeta, digest: 'ab'.repeat(32) }, letterMeta,
+  ].map(({ catalogBytes, ...rest }) => rest)));
+  const refused = invoke('verify-claim', claimBin, badRegistry);
+  assert.equal(refused.status, 1);
+  assert.equal(JSON.parse(refused.stderr).code, 'digest');
+});
+
 test('正式 CLI 读取双印版、生成样张与回读交接件', async context => {
   const dir = await mkdtemp(join(tmpdir(), 'proof-cli-'));
   context.after(() => rm(dir, { force: true, recursive: true }));

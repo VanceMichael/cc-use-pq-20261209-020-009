@@ -2,14 +2,15 @@ import { reconcile } from './desk/inventory.js';
 import { regionOf } from './plate/region.js';
 import { checkSlip, makeSlip, slipCap } from './receipt/register-slip.js';
 import { ProofFault, reject } from './errors.js';
-import { plateCap } from './plate/binary.js';
+import { finger, plateCap } from './plate/binary.js';
 import { encodePlate, scanPlate } from './plate/format.js';
 import { Depot } from './desk/depot.js';
 import { compare } from './desk/compare.js';
 import { produce } from './desk/impression.js';
 import { archiveCap, checkRelease, release } from './receipt/archive.js';
+import { catalogPrefix, checkClaim, claimCap, issueClaim, parseCatalog } from './receipt/claim.js';
 import { readFile, writeComplete } from './cli/files.js';
-import { configCap, draft, expected, json, slip, window, work } from './cli/input.js';
+import { configCap, draft, expected, json, names, registry, scope, slip, window, work } from './cli/input.js';
 
 const help = `离线版画样张交接台
   encode <印版 JSON> <输出印版>
@@ -21,7 +22,10 @@ const help = `离线版画样张交接台
   sample <作业 JSON> <印版> [更多印版...]
   compare <旧作业 JSON> <新作业 JSON> <印版> [更多印版...]
   release <作业 JSON> <输出交接件> <印版> [更多印版...]
-  verify <交接件>`;
+  verify <交接件>
+  catalog <印版>
+  claim <许可区 JSON> <作业 JSON> <输出领取件> <印版> [更多印版...] [--layers <名单 JSON>]
+  verify-claim <领取件> <登记 JSON>`;
 
 function args(input: string[], min: number, max = min): void {
   if (input.length < min || input.length > max) {
@@ -96,9 +100,62 @@ async function run([command, ...input]: string[]): Promise<unknown> {
     case 'verify':
       args(input, 1);
       return checkRelease(await readFile(input[0], archiveCap));
+    case 'catalog': {
+      args(input, 1);
+      const bytes = await readFile(input[0], plateCap);
+      const prefix = catalogPrefix(bytes);
+      const catalog = parseCatalog(prefix);
+      return {
+        ref: { studio: catalog.header.studio, id: catalog.header.id, revision: catalog.header.revision },
+        digest: finger(bytes), catalogDigest: catalog.directoryDigest.toString('hex'),
+        ink: catalog.header.ink, width: catalog.header.width, height: catalog.header.height,
+        catalogBytes: prefix.length,
+      };
+    }
+    case 'claim': {
+      if (input.length < 4) reject('format', '参数数量错误，请查看 --help');
+      const flagAt = input.findIndex(part => part === '--layers');
+      const positional = flagAt === -1 ? input : input.slice(0, flagAt);
+      if (positional.length < 4 || positional.length > 11
+          || (flagAt !== -1 && (flagAt !== input.length - 2 || positional.includes('--layers')))) {
+        reject('format', '参数数量错误，请查看 --help');
+      }
+      const [scopePath, orderPath, output, ...platePaths] = positional;
+      const chosen = flagAt === -1 ? undefined
+        : names(await j(input[flagAt + 1]!));
+      const order = work(await j(orderPath));
+      const bytes = issueClaim(await load(platePaths), order, scope(await j(scopePath)), chosen);
+      const result = checkClaim(bytes, await buildRegistry(order, platePaths, chosen));
+      await writeComplete(output, bytes);
+      return { ...result, bytes: bytes.length };
+    }
+    case 'verify-claim': {
+      args(input, 2);
+      return checkClaim(await readFile(input[0], claimCap), registry(await j(input[1])));
+    }
     default:
       reject('format', '未知命令，请查看 --help');
   }
+}
+
+async function buildRegistry(order: ReturnType<typeof work>, platePaths: string[],
+    chosen: readonly string[] | undefined): Promise<ReturnType<typeof registry>> {
+  const wanted = new Set(chosen ?? order.layers.map(layer => layer.name));
+  const rows: ReturnType<typeof registry> = [];
+  for (const path of platePaths) {
+    const bytes = await readFile(path, plateCap);
+    const added = new Depot().add(bytes);
+    const layer = order.layers.find(item => item.plate.studio === added.header.studio
+      && item.plate.id === added.header.id && item.plate.revision === added.header.revision);
+    if (!layer || !wanted.has(layer.name)) continue;
+    rows.push({
+      ref: { studio: added.header.studio, id: added.header.id, revision: added.header.revision },
+      digest: added.digest,
+      catalogDigest: parseCatalog(catalogPrefix(bytes)).directoryDigest.toString('hex'),
+      ink: added.header.ink, width: added.header.width, height: added.header.height,
+    });
+  }
+  return rows;
 }
 
 const input = process.argv.slice(2);
